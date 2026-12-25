@@ -285,6 +285,80 @@ def extend(nodes, links, people, target):
         links.extend(zip(chain, chain[1:]))
 
 
+def tighten(nodes, links, people, fixed):
+    """Shorten movable junctions without dropping any covered cell."""
+    xy = people[:, :2]
+    tree = cKDTree(xy)
+    graph = nx.Graph(links)
+    # Peel off branch tips to identify links carrying through trips.
+    core = graph.copy()
+    fringe = [v for v in core if v >= fixed and core.degree(v) == 1]
+    while fringe:
+        v = fringe.pop()
+        u = next(iter(core[v]))
+        core.remove_node(v)
+        if u >= fixed and core.degree(u) == 1:
+            fringe.append(u)
+    angles = np.arange(36) * np.pi / 18
+    directions = np.column_stack((np.cos(angles), np.sin(angles)))
+    counts = np.zeros(len(xy), dtype=int)
+    covered = {}
+
+    def near_track(a, b):
+        steps = max(1, int(np.linalg.norm(b - a) / 0.05))
+        samples = a + np.linspace(0, 1, steps + 1)[:, None] * (b - a)
+        cells = tree.query_ball_point(samples, 1.0)
+        return np.unique(np.concatenate(cells).astype(int))
+
+    for a, b in links:
+        cells = near_track(nodes[a], nodes[b])
+        covered[a, b] = covered[b, a] = cells
+        counts[cells] += 1
+
+    def serves_all(centers, ends, required):
+        # Test the nearest sample on each segment analytically for all moves.
+        reached = np.zeros((len(centers), len(required)), dtype=bool)
+        for end in ends:
+            offsets = xy[required] - end
+            delta = centers - end
+            squared = np.sum(delta * delta, axis=1)[:, None]
+            steps = np.maximum(1, np.floor(np.sqrt(squared) / 0.05))
+            t = (delta @ offsets.T) / squared
+            t = np.rint(np.clip(t, 0, 1) * steps) / steps
+            error = offsets[None, :, :] - delta[:, None, :] * t[:, :, None]
+            reached |= np.sum(error**2, axis=2) < 0.999999**2
+        return reached.all(axis=1)
+
+    for radius in (0.8, 0.4, 0.2, 0.1, 0.05, 0.02, 0.01, 0.005):
+        for i in range(len(nodes) - 1, fixed - 1, -1):
+            adjacent = sorted(graph[i])
+            ends = np.array([nodes[j] for j in adjacent])
+            before = np.linalg.norm(ends - nodes[i], axis=1)
+            choices = nodes[i] + radius * directions
+            lengths = cdist(choices, ends)
+            keep = lengths.sum(axis=1) < before.sum() - 1e-5
+            keep &= lengths.min(axis=1) > 0.002
+            keep &= np.abs(choices).max(axis=1) <= 30
+            if i in core:
+                trunk = [k for k, j in enumerate(adjacent) if core.has_edge(i, j)]
+                for pos, a in enumerate(trunk):
+                    for b in trunk[pos + 1 :]:
+                        keep &= lengths[:, a] + lengths[:, b] <= before[a] + before[b]
+            if not keep.any():
+                continue
+            for j in adjacent:
+                counts[covered[i, j]] -= 1
+            cells = np.unique(np.concatenate([covered[i, j] for j in adjacent]))
+            required = cells[counts[cells] == 0]
+            valid = choices[keep][serves_all(choices[keep], ends, required)]
+            if len(valid):
+                nodes[i] = valid[cdist(valid, ends).sum(axis=1).argmin()]
+                for j in adjacent:
+                    covered[i, j] = covered[j, i] = near_track(nodes[i], nodes[j])
+            for j in adjacent:
+                counts[covered[i, j]] += 1
+
+
 def design(city):
     peaks = np.array(city["peaks"], float)
     people = np.array(city["people"], float)
@@ -307,6 +381,7 @@ def design(city):
     )
     target = max(target, 0.587 + 0.173 * np.log(max(population / 3e6, 1)))
     extend(nodes, links, people, min(0.754, target))
+    tighten(nodes, links, people, len(peaks))
     return {
         "nodes": np.array(nodes).tolist(),
         "links": links,
